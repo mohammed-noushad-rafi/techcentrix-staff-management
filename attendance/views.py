@@ -1,18 +1,20 @@
-from datetime import date, datetime, timedelta
+from datetime import date, timedelta
 from django.utils import timezone
-from rest_framework import permissions, status, viewsets
+from rest_framework import permissions, viewsets
 from rest_framework.decorators import action
 from rest_framework.response import Response
 from rest_framework.views import APIView
+from accounts.permissions import IsAdmin
 from .models import OfficeLocation, AttendanceRecord, LeaveRequest
 from .serializers import (
     OfficeLocationSerializer, AttendanceRecordSerializer, LeaveRequestSerializer
 )
+from .services import (
+    InvalidCoordinates, local_now, local_today, mark_absent_for_date,
+    office_for_user, parse_coordinates,
+)
 
 
-class IsAdmin(permissions.BasePermission):
-    def has_permission(self, request, view):
-        return request.user.is_authenticated and request.user.role == 'admin'
 
 
 # ─────────────────────────────────────────────────────────
@@ -46,19 +48,13 @@ class CheckInView(APIView):
         if request.user.role == 'admin':
             return Response({'detail': 'Admin cannot check in.'}, status=400)
 
-        lat = request.data.get('lat')
-        lng = request.data.get('lng')
-        if lat is None or lng is None:
-            return Response({'detail': 'lat and lng are required.'}, status=400)
-        lat, lng = float(lat), float(lng)
+        try:
+            lat, lng = parse_coordinates(request.data.get('lat'), request.data.get('lng'))
+        except InvalidCoordinates as e:
+            return Response({'detail': str(e)}, status=400)
 
         # Find the applicable office location
-        dept = getattr(request.user, 'staff_profile', None)
-        dept_name = dept.department if dept else ''
-        location = (
-            OfficeLocation.objects.filter(is_active=True, department=dept_name).first()
-            or OfficeLocation.objects.filter(is_active=True, department='').first()
-        )
+        location = office_for_user(request.user)
         if not location:
             return Response({'detail': 'No office location configured. Contact admin.'}, status=400)
 
@@ -70,7 +66,8 @@ class CheckInView(APIView):
                 'within_range': False,
             }, status=400)
 
-        today = date.today()
+        now = local_now()
+        today = now.date()
         record, created = AttendanceRecord.objects.get_or_create(
             user=request.user, date=today,
             defaults={'office_location': location},
@@ -79,7 +76,8 @@ class CheckInView(APIView):
         if record.check_in_time:
             return Response({'detail': 'Already checked in today.', 'record': AttendanceRecordSerializer(record).data}, status=200)
 
-        record.check_in_time = timezone.now().time()
+        # Stored in local (IST) time so it can be compared with shift_start.
+        record.check_in_time = now.time().replace(microsecond=0)
         record.check_in_lat  = lat
         record.check_in_lng  = lng
         record.office_location = location
@@ -102,13 +100,13 @@ class CheckOutView(APIView):
         if request.user.role == 'admin':
             return Response({'detail': 'Admin cannot check out.'}, status=400)
 
-        lat = request.data.get('lat')
-        lng = request.data.get('lng')
-        if lat is None or lng is None:
-            return Response({'detail': 'lat and lng are required.'}, status=400)
-        lat, lng = float(lat), float(lng)
+        try:
+            lat, lng = parse_coordinates(request.data.get('lat'), request.data.get('lng'))
+        except InvalidCoordinates as e:
+            return Response({'detail': str(e)}, status=400)
 
-        today = date.today()
+        now = local_now()
+        today = now.date()
         try:
             record = AttendanceRecord.objects.get(user=request.user, date=today)
         except AttendanceRecord.DoesNotExist:
@@ -119,7 +117,7 @@ class CheckOutView(APIView):
         if record.check_out_time:
             return Response({'detail': 'Already checked out today.', 'record': AttendanceRecordSerializer(record).data})
 
-        record.check_out_time = timezone.now().time()
+        record.check_out_time = now.time().replace(microsecond=0)
         record.check_out_lat  = lat
         record.check_out_lng  = lng
         record.compute_totals()
@@ -143,7 +141,7 @@ class MyAttendanceView(APIView):
     permission_classes = [permissions.IsAuthenticated]
 
     def get(self, request):
-        today = date.today()
+        today = local_today()
         month = int(request.query_params.get('month', today.month))
         year  = int(request.query_params.get('year',  today.year))
 
@@ -165,26 +163,22 @@ class MyAttendanceView(APIView):
             avg_hours = round(sum(hrs) / len(hrs), 1)
 
         # streak (consecutive present/late days up to today)
+        attended = set(
+            AttendanceRecord.objects.filter(
+                user=request.user, status__in=('present', 'late'), date__lte=today,
+            ).values_list('date', flat=True)
+        )
         streak = 0
         check = today
-        while True:
-            rec = records.filter(date=check).first()
-            if rec and rec.status in ('present', 'late'):
-                streak += 1
-                check -= timedelta(days=1)
-            else:
-                break
+        while check in attended:
+            streak += 1
+            check -= timedelta(days=1)
 
         # today's record
         today_record = records.filter(date=today).first()
 
         # active office location
-        dept = getattr(request.user, 'staff_profile', None)
-        dept_name = dept.department if dept else ''
-        location = (
-            OfficeLocation.objects.filter(is_active=True, department=dept_name).first()
-            or OfficeLocation.objects.filter(is_active=True, department='').first()
-        )
+        location = office_for_user(request.user)
 
         return Response({
             'month': month, 'year': year,
@@ -223,9 +217,17 @@ class LeaveRequestViewSet(viewsets.ModelViewSet):
     def perform_create(self, serializer):
         serializer.save(user=self.request.user)
 
+    def perform_destroy(self, instance):
+        if instance.status != 'pending' and self.request.user.role != 'admin':
+            from rest_framework.exceptions import ValidationError
+            raise ValidationError('Only pending leave requests can be withdrawn.')
+        instance.delete()
+
     @action(detail=True, methods=['post'], permission_classes=[IsAdmin])
     def approve(self, request, pk=None):
         leave = self.get_object()
+        if leave.status != 'pending':
+            return Response({'detail': f'Leave is already {leave.status}.'}, status=400)
         leave.status      = 'approved'
         leave.reviewed_by = request.user
         leave.reviewed_at = timezone.now()
@@ -245,6 +247,8 @@ class LeaveRequestViewSet(viewsets.ModelViewSet):
     @action(detail=True, methods=['post'], permission_classes=[IsAdmin])
     def reject(self, request, pk=None):
         leave = self.get_object()
+        if leave.status != 'pending':
+            return Response({'detail': f'Leave is already {leave.status}.'}, status=400)
         leave.status      = 'rejected'
         leave.reviewed_by = request.user
         leave.reviewed_at = timezone.now()
@@ -263,7 +267,7 @@ class AdminTodayView(APIView):
 
     def get(self, request):
         from accounts.models import StaffProfile
-        today   = date.today()
+        today   = local_today()
         records = AttendanceRecord.objects.filter(date=today).select_related('user')
 
         checked_in     = records.filter(check_in_time__isnull=False, check_out_time__isnull=True)
@@ -298,7 +302,7 @@ class AdminStaffAttendanceView(APIView):
 
     def get(self, request, user_id):
         from accounts.models import User
-        today = date.today()
+        today = local_today()
         month = int(request.query_params.get('month', today.month))
         year  = int(request.query_params.get('year',  today.year))
         try:
@@ -345,6 +349,12 @@ class AdminOverrideView(APIView):
 
         if not all([user_id, d, stat]):
             return Response({'detail': 'user_id, date, and status are required.'}, status=400)
+        if stat not in dict(AttendanceRecord.STATUS_CHOICES):
+            return Response({'detail': f'Invalid status "{stat}".'}, status=400)
+        try:
+            d = date.fromisoformat(str(d))
+        except ValueError:
+            return Response({'detail': 'date must be YYYY-MM-DD.'}, status=400)
 
         try:
             user = User.objects.get(id=user_id)
@@ -376,18 +386,12 @@ class NearbyCheckView(APIView):
     permission_classes = [permissions.IsAuthenticated]
 
     def get(self, request):
-        lat = request.query_params.get('lat')
-        lng = request.query_params.get('lng')
-        if not lat or not lng:
-            return Response({'detail': 'lat and lng required.'}, status=400)
-        lat, lng = float(lat), float(lng)
+        try:
+            lat, lng = parse_coordinates(request.query_params.get('lat'), request.query_params.get('lng'))
+        except InvalidCoordinates as e:
+            return Response({'detail': str(e)}, status=400)
 
-        dept = getattr(request.user, 'staff_profile', None)
-        dept_name = dept.department if dept else ''
-        location = (
-            OfficeLocation.objects.filter(is_active=True, department=dept_name).first()
-            or OfficeLocation.objects.filter(is_active=True, department='').first()
-        )
+        location = office_for_user(request.user)
         if not location:
             return Response({'detail': 'No office location configured.'}, status=400)
 
@@ -409,21 +413,13 @@ class AdminMarkAbsentView(APIView):
     permission_classes = [IsAdmin]
 
     def post(self, request):
-        from django.core.management import call_command
-        from io import StringIO
-        target_date = request.data.get('date', None)
-        out = StringIO()
+        raw = request.data.get('date')
         try:
-            if target_date:
-                call_command('mark_absent', date=target_date, stdout=out)
-            else:
-                call_command('mark_absent', stdout=out)
-            return Response({
-                'detail': 'Absent marking complete.',
-                'log': out.getvalue(),
-            })
-        except Exception as e:
-            return Response({'detail': str(e)}, status=400)
+            target = date.fromisoformat(raw) if raw else None
+        except ValueError:
+            return Response({'detail': 'date must be YYYY-MM-DD.'}, status=400)
+        marked = mark_absent_for_date(target)
+        return Response({'detail': 'Absent marking complete.', 'marked': marked})
 
 
 class AttendanceReportView(APIView):
@@ -450,17 +446,18 @@ class AttendanceReportView(APIView):
         else:
             user = request.user
 
-        today = date.today()
+        today = local_today()
         from_date = date.fromisoformat(from_str) if from_str else date(today.year, today.month, 1)
         to_date   = date.fromisoformat(to_str)   if to_str   else today
 
         records = AttendanceRecord.objects.filter(
             user=user, date__gte=from_date, date__lte=to_date).order_by('date')
 
+        by_date = {r.date: r for r in records}
         daily = []
         d = from_date
         while d <= to_date:
-            rec = records.filter(date=d).first()
+            rec = by_date.get(d)
             daily.append({
                 'date':         str(d),
                 'day':          d.strftime('%a'),
@@ -514,27 +511,41 @@ class AttendanceReportAllView(APIView):
     def get(self, request):
         from accounts.models import StaffProfile
         from datetime import date, timedelta
-        today     = date.today()
+        today     = local_today()
         from_date = date.fromisoformat(request.query_params.get('from_date', str(date(today.year, today.month, 1))))
         to_date   = date.fromisoformat(request.query_params.get('to_date', str(today)))
         working_days = sum(1 for i in range((to_date-from_date).days+1)
                            if (from_date+timedelta(days=i)).weekday() < 5)
+        from django.db.models import Count, Q, Sum
+        profiles = (
+            StaffProfile.objects.filter(status='active').exclude(user__role='admin')
+            .select_related('user')
+            .annotate(
+                present=Count('user__attendance_records', filter=Q(
+                    user__attendance_records__date__gte=from_date,
+                    user__attendance_records__date__lte=to_date,
+                    user__attendance_records__status__in=['present', 'late'])),
+                late=Count('user__attendance_records', filter=Q(
+                    user__attendance_records__date__gte=from_date,
+                    user__attendance_records__date__lte=to_date,
+                    user__attendance_records__status='late')),
+                absent=Count('user__attendance_records', filter=Q(
+                    user__attendance_records__date__gte=from_date,
+                    user__attendance_records__date__lte=to_date,
+                    user__attendance_records__status='absent')),
+                hours=Sum('user__attendance_records__total_hours', filter=Q(
+                    user__attendance_records__date__gte=from_date,
+                    user__attendance_records__date__lte=to_date)),
+            )
+        )
         result = []
-        for profile in StaffProfile.objects.filter(status='active').select_related('user'):
-            user = profile.user
-            if user.role == 'admin': continue
-            records = AttendanceRecord.objects.filter(user=user, date__gte=from_date, date__lte=to_date)
-            present = records.filter(status__in=['present','late']).count()
-            late    = records.filter(status='late').count()
-            absent  = records.filter(status='absent').count()
-            hours_list  = [r.total_hours for r in records if r.total_hours]
-            total_hours = round(sum(hours_list), 2) if hours_list else 0
-            pct = round(present / working_days * 100, 1) if working_days else 0
+        for profile in profiles:  # one query for all staff instead of 4 per person
+            pct = round(profile.present / working_days * 100, 1) if working_days else 0
             result.append({
-                'user_id': user.id, 'full_name': profile.full_name,
-                'role': user.role, 'department': profile.department,
-                'present': present, 'absent': absent, 'late': late,
-                'total_hours': total_hours, 'attendance_pct': pct,
+                'user_id': profile.user_id, 'full_name': profile.full_name,
+                'role': profile.user.role, 'department': profile.department,
+                'present': profile.present, 'absent': profile.absent, 'late': profile.late,
+                'total_hours': round(profile.hours or 0, 2), 'attendance_pct': pct,
             })
         result.sort(key=lambda x: x['attendance_pct'], reverse=True)
         return Response({'period': {'from_date': str(from_date), 'to_date': str(to_date),
@@ -558,13 +569,11 @@ class AttendanceReportPDFView(APIView):
         except ImportError:
             return Response({'detail': 'reportlab not installed. Run: pip install reportlab'}, status=500)
 
-        report_view = AttendanceReportView()
         data_response = AttendanceReportView().get(request)
         if data_response.status_code != 200:
             return data_response
         data = data_response.data
 
-        from datetime import date
         buffer = io.BytesIO()
         doc = SimpleDocTemplate(buffer, pagesize=A4,
             topMargin=1.5*cm, bottomMargin=1.5*cm, leftMargin=2*cm, rightMargin=2*cm)
@@ -577,7 +586,7 @@ class AttendanceReportPDFView(APIView):
         # Header
         hdr = Table([[
             Paragraph('<font color="#1B9CD8" size="20"><b>techCentrix</b></font><br/><font color="#6B7280" size="9">Smart Staff Management System</font>', styles['Normal']),
-            Paragraph(f'<font color="#6B7280" size="9"><b>ATTENDANCE REPORT</b><br/>Generated: {date.today().strftime("%d %B %Y")}</font>', styles['Normal']),
+            Paragraph(f'<font color="#6B7280" size="9"><b>ATTENDANCE REPORT</b><br/>Generated: {local_today().strftime("%d %B %Y")}</font>', styles['Normal']),
         ]], colWidths=[10*cm, 7*cm])
         hdr.setStyle(TableStyle([('ALIGN',(1,0),(1,0),'RIGHT'),('LINEBELOW',(0,0),(-1,0),2,BLUE),('BOTTOMPADDING',(0,0),(-1,0),10)]))
         story += [hdr, Spacer(1, 0.4*cm)]

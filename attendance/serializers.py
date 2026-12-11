@@ -30,6 +30,15 @@ class AttendanceRecordSerializer(serializers.ModelSerializer):
         read_only_fields = ['id', 'user', 'late_minutes', 'total_hours',
                             'created_at', 'updated_at']
 
+    def validate(self, attrs):
+        start = attrs.get('from_date', getattr(self.instance, 'from_date', None))
+        end = attrs.get('to_date', getattr(self.instance, 'to_date', None))
+        if start and end and end < start:
+            raise serializers.ValidationError({'to_date': 'to_date cannot be before from_date.'})
+        if self.instance is not None and self.instance.status != 'pending':
+            raise serializers.ValidationError('Only pending leave requests can be edited.')
+        return attrs
+
     def get_full_name(self, obj):
         try:
             return obj.user.staff_profile.full_name
@@ -56,6 +65,15 @@ class LeaveRequestSerializer(serializers.ModelSerializer):
         ]
         read_only_fields = ['id', 'user', 'status', 'reviewed_by',
                             'reviewed_at', 'created_at']
+
+    def validate(self, attrs):
+        start = attrs.get('from_date', getattr(self.instance, 'from_date', None))
+        end = attrs.get('to_date', getattr(self.instance, 'to_date', None))
+        if start and end and end < start:
+            raise serializers.ValidationError({'to_date': 'to_date cannot be before from_date.'})
+        if self.instance is not None and self.instance.status != 'pending':
+            raise serializers.ValidationError('Only pending leave requests can be edited.')
+        return attrs
 
     def get_full_name(self, obj):
         try:

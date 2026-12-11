@@ -19,7 +19,24 @@ class User(AbstractUser):
         return f"{self.username} ({self.role})"
 
 
+class StaffProfileQuerySet(models.QuerySet):
+    def with_task_counts(self):
+        """Annotate task counters in the same query (avoids 3 extra queries per row)."""
+        from django.db.models import Count, Q
+        return self.annotate(
+            _task_count=Count('user__assigned_tasks', distinct=True),
+            _completed_task_count=Count('user__assigned_tasks', distinct=True,
+                                        filter=Q(user__assigned_tasks__is_completed=True)),
+            _pending_verification_count=Count(
+                'user__assigned_tasks', distinct=True,
+                filter=Q(user__assigned_tasks__submitted_for_review=True,
+                         user__assigned_tasks__is_completed=False)),
+        )
+
+
 class StaffProfile(models.Model):
+    objects = StaffProfileQuerySet.as_manager()
+
     EXPERIENCE_CHOICES = [
         ('fresher', 'Fresher'),
         ('experienced', 'Experienced'),
