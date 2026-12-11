@@ -34,14 +34,31 @@ class StaffProfileSerializer(serializers.ModelSerializer):
         ]
         read_only_fields = ['id', 'user', 'created_at', 'updated_at']
 
+    # Use annotated values when the queryset provides them (see
+    # StaffProfileQuerySet.with_task_counts); fall back to a query otherwise.
     def get_task_count(self, obj):
+        if hasattr(obj, '_task_count'):
+            return obj._task_count
         return obj.user.assigned_tasks.count()
 
     def get_completed_task_count(self, obj):
+        if hasattr(obj, '_completed_task_count'):
+            return obj._completed_task_count
         return obj.user.assigned_tasks.filter(is_completed=True).count()
 
     def get_pending_verification_count(self, obj):
+        if hasattr(obj, '_pending_verification_count'):
+            return obj._pending_verification_count
         return obj.user.assigned_tasks.filter(submitted_for_review=True, is_completed=False).count()
+
+
+class SelfProfileSerializer(serializers.ModelSerializer):
+    """Fields staff may edit on their own profile. Role, department, status,
+    dates and mentor are admin-managed and deliberately excluded."""
+
+    class Meta:
+        model = StaffProfile
+        fields = ['phone', 'photo', 'college', 'degree', 'skills']
 
 
 class CreateStaffSerializer(serializers.Serializer):

@@ -1,20 +1,17 @@
 from django.utils import timezone
 from django_filters.rest_framework import DjangoFilterBackend
-from rest_framework import viewsets, permissions, filters, status
+from rest_framework import viewsets, permissions, filters
 from rest_framework.decorators import action
 from rest_framework.response import Response
-from .models import (Task, SubTask, Label, TaskLabel, ChecklistItem,
-                      Attachment, Comment, ActivityLog, Notification)
+from accounts.permissions import IsAdmin, IsAdminOrReadOnly
+from .models import (Task, SubTask, Label, ChecklistItem,
+                      ActivityLog, Notification)
 from .serializers import (
     TaskSerializer, SubTaskSerializer, LabelSerializer,
-    ChecklistItemSerializer, AttachmentSerializer,
-    CommentSerializer, ActivityLogSerializer, NotificationSerializer,
+    ChecklistItemSerializer, CommentSerializer, ActivityLogSerializer, NotificationSerializer,
 )
 
 
-class IsAdmin(permissions.BasePermission):
-    def has_permission(self, request, view):
-        return request.user.is_authenticated and request.user.role == 'admin'
 
 
 class TaskViewSet(viewsets.ModelViewSet):
@@ -23,7 +20,7 @@ class TaskViewSet(viewsets.ModelViewSet):
     Staff: read their own tasks only (via /api/my-tasks/)
     """
     serializer_class = TaskSerializer
-    permission_classes = [permissions.IsAuthenticated]
+    permission_classes = [IsAdminOrReadOnly]
     filter_backends = [DjangoFilterBackend, filters.SearchFilter, filters.OrderingFilter]
     filterset_fields = ['board', 'column', 'priority', 'assignee', 'is_completed',
                         'submitted_for_review', 'status', 'team']

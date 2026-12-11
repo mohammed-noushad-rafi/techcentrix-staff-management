@@ -1,9 +1,8 @@
 from rest_framework import viewsets, permissions, status
 from rest_framework.decorators import action
 from rest_framework.response import Response
-from workspaces.models import Workspace
 from .models import Board, Column, DEFAULT_COLUMNS
-from .serializers import BoardSerializer, ColumnSerializer, ColumnReorderSerializer
+from .serializers import BoardSerializer, ColumnSerializer
 
 
 class BoardViewSet(viewsets.ModelViewSet):

@@ -1,19 +1,19 @@
 from django.utils import timezone
-from rest_framework import permissions, status, viewsets
+from rest_framework import permissions, viewsets
 from rest_framework.decorators import action
 from rest_framework.response import Response
+from accounts.permissions import IsAdmin, IsAdminOrReadOnly
+from rest_framework.throttling import AnonRateThrottle
 from rest_framework.views import APIView
+from django.db.models import Q
 from rest_framework_simplejwt.tokens import RefreshToken
 from .models import User, StaffProfile, Team
 from .serializers import (
-    UserSerializer, StaffProfileSerializer,
-    CreateStaffSerializer, MeSerializer, TeamSerializer,
+    StaffProfileSerializer,
+    CreateStaffSerializer, MeSerializer, SelfProfileSerializer, TeamSerializer,
 )
 
 
-class IsAdmin(permissions.BasePermission):
-    def has_permission(self, request, view):
-        return request.user.is_authenticated and request.user.role == 'admin'
 
 
 class IsAdminOrSelf(permissions.BasePermission):
@@ -25,8 +25,13 @@ class IsAdminOrSelf(permissions.BasePermission):
 # AUTH
 # ─────────────────────────────────────────
 
+class LoginRateThrottle(AnonRateThrottle):
+    scope = 'login'
+
+
 class LoginView(APIView):
     permission_classes = [permissions.AllowAny]
+    throttle_classes = [LoginRateThrottle]
 
     def post(self, request):
         from django.contrib.auth import authenticate
@@ -57,7 +62,7 @@ class MeView(APIView):
             profile = request.user.staff_profile
         except StaffProfile.DoesNotExist:
             return Response({'detail': 'No profile found.'}, status=404)
-        serializer = StaffProfileSerializer(profile, data=request.data, partial=True)
+        serializer = SelfProfileSerializer(profile, data=request.data, partial=True)
         serializer.is_valid(raise_exception=True)
         serializer.save()
         return Response(MeSerializer(request.user).data)
@@ -80,7 +85,7 @@ class StaffViewSet(viewsets.ModelViewSet):
     permission_classes = [IsAdmin]
 
     def get_queryset(self):
-        qs = StaffProfile.objects.select_related('user').all()
+        qs = StaffProfile.objects.select_related('user').with_task_counts()
         role = self.request.query_params.get('role')
         department = self.request.query_params.get('department')
         status_filter = self.request.query_params.get('status')
@@ -95,7 +100,7 @@ class StaffViewSet(viewsets.ModelViewSet):
         if experience:
             qs = qs.filter(experience_type=experience)
         if search:
-            qs = qs.filter(full_name__icontains=search) | qs.filter(job_role__icontains=search) | qs.filter(college__icontains=search)
+            qs = qs.filter(Q(full_name__icontains=search) | Q(job_role__icontains=search) | Q(college__icontains=search))
         return qs.order_by('-created_at')
 
     def create(self, request, *args, **kwargs):
@@ -162,7 +167,7 @@ class TeamViewSet(viewsets.ModelViewSet):
     /api/teams/{id}/tasks/        GET team tasks
     """
     serializer_class = TeamSerializer
-    permission_classes = [permissions.IsAuthenticated]
+    permission_classes = [IsAdminOrReadOnly]
 
     def get_queryset(self):
         user = self.request.user
@@ -275,7 +280,7 @@ class StaffSearchView(APIView):
     permission_classes = [IsAdmin]
 
     def get(self, request):
-        qs = StaffProfile.objects.filter(status='active').select_related('user')
+        qs = StaffProfile.objects.filter(status='active').select_related('user').with_task_counts()
         role = request.query_params.get('role')
         department = request.query_params.get('department')
         skills = request.query_params.get('skills')
@@ -290,7 +295,6 @@ class StaffSearchView(APIView):
             qs = qs.filter(experience_type=experience_type)
         search = request.query_params.get('search')
         if search:
-            from django.db.models import Q
             qs = qs.filter(Q(full_name__icontains=search) | Q(job_role__icontains=search) | Q(college__icontains=search))
         return Response(StaffProfileSerializer(qs, many=True).data)
 
@@ -336,7 +340,6 @@ class SubmitTaskView(APIView):
         task.status = 'done_pending'
 
         # Move to Done-Pending column if it exists
-        from boards.models import Column
         pending_col = task.board.columns.filter(name__iexact='done').first()
         if pending_col:
             task.column = pending_col
