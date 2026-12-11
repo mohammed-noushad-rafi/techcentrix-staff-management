@@ -1,0 +1,9 @@
+line-length = 120
+extend-exclude = ["*/migrations/*"]
+
+[lint]
+select = ["E", "F", "B"]
+ignore = ["E501", "E701", "E702", "E741", "B904"]
+
+[lint.per-file-ignores]
+"kanban_backend/settings_test.py" = ["F403", "F405", "E402"]
