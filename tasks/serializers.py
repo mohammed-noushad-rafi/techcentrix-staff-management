@@ -1,7 +1,7 @@
 from rest_framework import serializers
 from accounts.serializers import UserSerializer
 from accounts.models import User
-from .models import (Task, SubTask, Label, TaskLabel, ChecklistItem,
+from .models import (Task, SubTask, Label, ChecklistItem,
                       Attachment, Comment, ActivityLog, Notification)
 
 
